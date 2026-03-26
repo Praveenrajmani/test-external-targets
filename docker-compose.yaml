@@ -1,0 +1,112 @@
+services:
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka
+    container_name: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: kafka-broker-api-versions --bootstrap-server localhost:29092
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    networks:
+      - test-net
+
+  init-kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: init-kafka
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: /bin/bash
+    command: >
+      -c "
+      kafka-topics --bootstrap-server kafka:29092 --create --topic api-logs --partitions 3 --replication-factor 1 --if-not-exists &&
+      kafka-topics --bootstrap-server kafka:29092 --create --topic audit-logs --partitions 3 --replication-factor 1 --if-not-exists &&
+      echo 'Kafka topics created: api-logs, audit-logs'
+      "
+    networks:
+      - test-net
+
+  webhook:
+    build: ./webhook-receiver
+    hostname: webhook
+    container_name: webhook
+    ports:
+      - "9090:9090"
+    healthcheck:
+      test: curl -sf http://localhost:9090/health || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - test-net
+
+  minio:
+    image: ${MINIO_IMAGE}
+    hostname: minio
+    container_name: minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_LICENSE: ${MINIO_LICENSE}
+      # API logs -> Kafka
+      MINIO_LOG_API_KAFKA_ENABLE: "on"
+      MINIO_LOG_API_KAFKA_BROKERS: "kafka:29092"
+      MINIO_LOG_API_KAFKA_TOPIC: "api-logs"
+      # API logs -> Webhook
+      MINIO_LOG_API_WEBHOOK_ENABLE: "on"
+      MINIO_LOG_API_WEBHOOK_ENDPOINT: "http://webhook:9090/api-logs"
+      # API log queue (disk persistence for all API log targets)
+      MINIO_LOG_API_QUEUE_DIR: "/queue/"
+      # Audit logs -> Kafka
+      MINIO_LOG_AUDIT_KAFKA_ENABLE: "on"
+      MINIO_LOG_AUDIT_KAFKA_BROKERS: "kafka:29092"
+      MINIO_LOG_AUDIT_KAFKA_TOPIC: "audit-logs"
+      # Audit logs -> Webhook
+      MINIO_LOG_AUDIT_WEBHOOK_ENABLE: "on"
+      MINIO_LOG_AUDIT_WEBHOOK_ENDPOINT: "http://webhook:9090/audit-logs"
+      # Audit log queue (disk persistence for all audit log targets)
+      MINIO_LOG_AUDIT_QUEUE_DIR: "/queue/"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      webhook:
+        condition: service_healthy
+      init-kafka:
+        condition: service_completed_successfully
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: curl -sf http://localhost:9000/minio/health/live || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - minio-data:/data
+      - minio-queue:/queue
+    networks:
+      - test-net
+
+volumes:
+  minio-data:
+  minio-queue:
+
+networks:
+  test-net:
+    driver: bridge
